@@ -1,8 +1,0 @@
-../Core/Src/foc.c:64:6:setPhaseVoltage	1
-../Core/Src/foc.c:87:6:setPwm	4
-../Core/Src/foc.c:105:7:normalizeAngle	2
-../Core/Src/foc.c:119:7:computeUqBySpeed	4
-../Core/Src/foc.c:152:7:velocityOpenloop	6
-../Core/Src/foc.c:205:6:updateSpeedRamp	5
-../Core/Src/foc.c:230:7:positionRamp	9
-../Core/Src/foc.c:255:6:positionControl	9
