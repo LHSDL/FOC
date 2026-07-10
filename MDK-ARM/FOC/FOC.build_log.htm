@@ -1,0 +1,69 @@
+<html>
+<body>
+<pre>
+<h1>µVision Build Log</h1>
+<h2>Tool Versions:</h2>
+IDE-Version: ¦ÌVision V5.43.1.0
+Copyright (C) 2025 ARM Ltd and ARM Germany GmbH. All rights reserved.
+License Information: a a, a, LIC=9WSKC-771Q6-DYKV3-A8WA4-8WHZ2-032LY
+ 
+Tool Versions:
+Toolchain:       MDK-ARM Plus  Version: 5.43.0.0
+Toolchain Path:  E:\software\keil5\ARM\ARMCLANG\Bin
+C Compiler:      ArmClang.exe V6.24
+Assembler:       Armasm.exe V6.24
+Linker/Locator:  ArmLink.exe V6.24
+Library Manager: ArmAr.exe V6.24
+Hex Converter:   FromElf.exe V6.24
+CPU DLL:         SARMCM3.DLL V5.43.0.0
+Dialog DLL:      DCM.DLL V1.17.5.0
+Target DLL:      STLink\ST-LINKIII-KEIL_SWO.dll V3.3.1.0
+Dialog DLL:      TCM.DLL V1.56.6.0
+ 
+<h2>Project:</h2>
+E:\stm32\robotdog\FOC\MDK-ARM\FOC.uvprojx
+Project File Date:  07/08/2026
+
+<h2>Output:</h2>
+*** Using Compiler 'V6.24', folder: 'E:\software\keil5\ARM\ARMCLANG\Bin'
+Build target 'FOC'
+../Core/Src/main.c(189): warning: format specifies type 'unsigned long' but the argument has type 'uint32_t' (aka 'unsigned int') [-Wformat]
+  187 |         "spd=%.0f tg=%.0f Uq=%.2f en=%d irq=%lu\r\n",
+      |                                             ~~~
+      |                                             %u
+  188 |         current_speed, target_speed,
+  189 |         computeUqBySpeed(current_speed), motor_enabled, irq_count);
+      |                                                         ^~~~~~~~~
+1 warning generated.
+compiling main.c...
+linking...
+Program Size: Code=24220 RO-data=948 RW-data=20 ZI-data=1988  
+FromELF: creating hex file...
+"FOC\FOC.axf" - 0 Error(s), 1 Warning(s).
+
+<h2>Software Packages used:</h2>
+
+Package Vendor: ARM
+                https://www.keil.com/pack/ARM.CMSIS.6.3.0.pack
+                ARM::CMSIS@6.3.0
+                CMSIS (Common Microcontroller Software Interface Standard)
+   * Component: CORE Version: 6.2.0
+
+Package Vendor: Keil
+                https://www.keil.com/pack/Keil.STM32F1xx_DFP.2.4.1.pack
+                Keil::STM32F1xx_DFP@2.4.1
+                STMicroelectronics STM32F1 Series Device Support, Drivers and Examples
+
+<h2>Collection of Component include folders:</h2>
+  ./RTE/_FOC
+  E:/software/keil5/ARM/CMSIS/6.3.0/CMSIS/Core/Include
+  E:/software/keil5/Keil/STM32F1xx_DFP/2.4.1/Device/Include
+
+<h2>Collection of Component Files used:</h2>
+
+   * Component: ARM::CMSIS:CORE@6.2.0
+      Include file:  CMSIS/Core/Include/tz_context.h
+Build Time Elapsed:  00:00:01
+</pre>
+</body>
+</html>

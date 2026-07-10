@@ -1,0 +1,7 @@
+../Core/Src/foc.c:64:6:setPhaseVoltage	64	static
+../Core/Src/foc.c:87:6:setPwm	40	static
+../Core/Src/foc.c:105:7:normalizeAngle	24	static
+../Core/Src/foc.c:119:7:computeUqBySpeed	32	static
+../Core/Src/foc.c:152:7:velocityOpenloop	32	static
+../Core/Src/foc.c:205:6:updateSpeedRamp	32	static
+../Core/Src/foc.c:230:6:positionControl	48	static

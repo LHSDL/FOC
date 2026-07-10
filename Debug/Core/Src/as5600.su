@@ -1,0 +1,5 @@
+../Core/Src/as5600.c:8:9:AS5600_Init	32	static
+../Core/Src/as5600.c:27:10:AS5600_ReadRawAngle	32	static
+../Core/Src/as5600.c:46:7:AS5600_ReadAngle	16	static
+../Core/Src/as5600.c:62:10:AS5600_ReadMagnitude	32	static
+../Core/Src/as5600.c:78:9:AS5600_ReadStatus	32	static
