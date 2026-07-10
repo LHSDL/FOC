@@ -4,4 +4,5 @@
 ../Core/Src/foc.c:119:7:computeUqBySpeed	32	static
 ../Core/Src/foc.c:152:7:velocityOpenloop	32	static
 ../Core/Src/foc.c:205:6:updateSpeedRamp	32	static
-../Core/Src/foc.c:230:6:positionControl	48	static
+../Core/Src/foc.c:230:7:positionRamp	32	static
+../Core/Src/foc.c:255:6:positionControl	48	static
