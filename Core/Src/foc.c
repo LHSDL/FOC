@@ -289,8 +289,65 @@ void updateSpeedRamp(float target)
  *   3. 误差在 ±PID_DEAD_ZONE 内 → 零电流锁定
  *   4. 电角度 = -当前角度 × 极对数（固定转子方向）
  * ================================================================ */
+float constrainPositionTarget(float target_deg)
+{
+    if (!SOFT_LIMIT_ENABLED)
+        return target_deg;
+
+    return _constrain(target_deg, SOFT_LIMIT_MIN_DEG, SOFT_LIMIT_MAX_DEG);
+}
+
+int8_t softLimitState(void)
+{
+    if (!SOFT_LIMIT_ENABLED)
+        return 0;
+    if (current_position <= SOFT_LIMIT_MIN_DEG)
+        return -1;
+    if (current_position >= SOFT_LIMIT_MAX_DEG)
+        return 1;
+    return 0;
+}
+
+float constrainVelocityTarget(float requested_velocity)
+{
+    if (!SOFT_LIMIT_ENABLED || requested_velocity == 0.0f)
+        return requested_velocity;
+
+    float available_distance;
+    if (requested_velocity > 0.0f)
+        available_distance = SOFT_LIMIT_MAX_DEG - current_position - SOFT_LIMIT_MARGIN_DEG;
+    else
+        available_distance = current_position - SOFT_LIMIT_MIN_DEG - SOFT_LIMIT_MARGIN_DEG;
+
+    if (available_distance <= 0.0f)
+        return 0.0f;
+
+    float safe_speed = sqrtf(2.0f * VELOCITY_ACCEL * available_distance);
+    if (fabsf(requested_velocity) > safe_speed)
+        return (requested_velocity > 0.0f) ? safe_speed : -safe_speed;
+
+    return requested_velocity;
+}
+
 float positionRamp(float current_target_deg, float final_target_deg, float dt_s)
 {
+    if (SOFT_LIMIT_ENABLED)
+    {
+        current_target_deg = constrainPositionTarget(current_target_deg);
+        final_target_deg = constrainPositionTarget(final_target_deg);
+
+        float error = final_target_deg - current_target_deg;
+        float max_step = POSITION_RAMP_SPEED * dt_s;
+        if (error > max_step)
+            current_target_deg += max_step;
+        else if (error < -max_step)
+            current_target_deg -= max_step;
+        else
+            current_target_deg = final_target_deg;
+
+        return constrainPositionTarget(current_target_deg);
+    }
+
     current_target_deg = fmodf(current_target_deg, 360.0f);
     final_target_deg = fmodf(final_target_deg, 360.0f);
     if (current_target_deg < 0.0f) current_target_deg += 360.0f;
@@ -390,9 +447,13 @@ void positionControl(float target_angle_deg)
     }
 
     /* 1. 角度误差，归一化到 [-180, 180] */
-    float error = target_angle_deg - current_position;
-    if (error > 180.0f)  error -= 360.0f;
-    if (error < -180.0f) error += 360.0f;
+    float target = constrainPositionTarget(target_angle_deg);
+    float error = target - current_position;
+    if (!SOFT_LIMIT_ENABLED)
+    {
+        if (error > 180.0f)  error -= 360.0f;
+        if (error < -180.0f) error += 360.0f;
+    }
 
     /* 2. 死区：到位后零电流锁定 */
     if (fabsf(error) < PID_DEAD_ZONE)

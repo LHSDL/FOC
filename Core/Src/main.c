@@ -194,7 +194,7 @@ int main(void)
 
     if (control_mode == MODE_VELOCITY && motor_enabled)
     {
-      updateVelocityRamp(target_velocity);
+      updateVelocityRamp(constrainVelocityTarget(target_velocity));
       velocityControl(current_velocity_target);
     }
 
@@ -241,6 +241,7 @@ int main(void)
         target_position = (float)atof(rx_buf + 3);
         target_position = fmodf(target_position, 360.0f);
         if (target_position < 0.0f) target_position += 360.0f;
+        target_position = constrainPositionTarget(target_position);
         position_ramp_tick = HAL_GetTick();
         char buf[32];
         int n = sprintf(buf, "OK POS %d\r\n", (int)target_position);
@@ -344,31 +345,35 @@ int main(void)
       {
         char buf[80];
         uint8_t flt_low = (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET) ? 1U : 0U;
+        int8_t limit_state = softLimitState();
         if (control_mode == MODE_POSITION) {
-          float err = ramped_position - current_position;
-          if (err > 180.0f) err -= 360.0f;
-          if (err < -180.0f) err += 360.0f;
+          float err = constrainPositionTarget(ramped_position) - current_position;
+          if (!SOFT_LIMIT_ENABLED) {
+            if (err > 180.0f) err -= 360.0f;
+            if (err < -180.0f) err += 360.0f;
+          }
           float uq = PID_KP * err;
           uq = _constrain(uq, -PID_OUTPUT_MAX, PID_OUTPUT_MAX);
-          int n = sprintf(buf, "POS tg=%d rp=%d cur=%d vel=%d err=%d up=%d en=%d flt=%u lat=%u\r\n",
+          int n = sprintf(buf, "POS tg=%d rp=%d cur=%d vel=%d err=%d up=%d en=%d flt=%u lat=%u lim=%d\r\n",
             (int)target_position, (int)ramped_position, (int)current_position,
-            (int)measured_velocity, (int)err, (int)uq, motor_enabled, flt_low, motor_fault_latched);
+            (int)measured_velocity, (int)err, (int)uq, motor_enabled, flt_low,
+            motor_fault_latched, (int)limit_state);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else if (control_mode == MODE_VELOCITY) {
-          int n = sprintf(buf, "VEL tg=%d cmd=%d cur=%d uq10=%d en=%d flt=%u lat=%u\r\n",
+          int n = sprintf(buf, "VEL tg=%d cmd=%d cur=%d uq10=%d en=%d flt=%u lat=%u lim=%d\r\n",
             (int)target_velocity, (int)current_velocity_target,
             (int)measured_velocity, (int)(velocity_uq * 10.0f), motor_enabled,
-            flt_low, motor_fault_latched);
+            flt_low, motor_fault_latched, (int)limit_state);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else if (control_mode == MODE_TORQUE) {
-          int n = sprintf(buf, "TORQUE uq=%d cur=%d vel=%d en=%d flt=%u lat=%u\r\n",
+          int n = sprintf(buf, "TORQUE uq=%d cur=%d vel=%d en=%d flt=%u lat=%u lim=%d\r\n",
             (int)debug_torque, (int)current_position, (int)measured_velocity,
-            motor_enabled, flt_low, motor_fault_latched);
+            motor_enabled, flt_low, motor_fault_latched, (int)limit_state);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else {
-          int n = sprintf(buf, "SPD spd=%d tg=%d vel=%d en=%d flt=%u lat=%u\r\n",
+          int n = sprintf(buf, "SPD spd=%d tg=%d vel=%d en=%d flt=%u lat=%u lim=%d\r\n",
             (int)current_speed, (int)target_speed, (int)measured_velocity,
-            motor_enabled, flt_low, motor_fault_latched);
+            motor_enabled, flt_low, motor_fault_latched, (int)limit_state);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         }
       }

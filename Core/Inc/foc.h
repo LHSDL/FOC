@@ -36,6 +36,10 @@
 #define VELOCITY_TARGET_MAX      1000.0f  /* deg/s */
 #define VELOCITY_ACCEL           1000.0f  /* deg/s^2 */
 #define VELOCITY_STOP_DEADBAND   5.0f     /* deg/s */
+#define SOFT_LIMIT_ENABLED        1U
+#define SOFT_LIMIT_MIN_DEG        35.0f
+#define SOFT_LIMIT_MAX_DEG        325.0f
+#define SOFT_LIMIT_MARGIN_DEG     5.0f
 #define POSITION_RAMP_SPEED     240.0f    /* position target speed (deg/s) */
 
 /* ========== 控制模式 ========== */
@@ -79,6 +83,9 @@ void  resetVelocityController(void);
 void  positionControl(float target_angle_deg);
 float positionRamp(float current_target_deg, float final_target_deg, float dt_s);
 void  motorUpdateSensor(uint16_t raw_angle);
+float constrainPositionTarget(float target_deg);
+float constrainVelocityTarget(float requested_velocity);
+int8_t softLimitState(void);
 
 /* ========== 工具 ========== */
 #define _constrain(amt, low, high) \
