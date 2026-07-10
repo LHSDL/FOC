@@ -45,6 +45,7 @@ static char     rx_buf[32];
 static volatile uint8_t rx_idx   = 0;
 static volatile uint8_t rx_ready = 0;
 static volatile uint8_t control_tick_1khz = 0;
+static volatile uint8_t fault_report_pending = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -69,6 +70,15 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   {
     control_divider = 0;
     control_tick_1khz = 1;
+  }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == MOTOR_FLT_Pin)
+  {
+    motorFaultTrip();
+    fault_report_pending = 1;
   }
 }
 
@@ -140,15 +150,28 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    if (fault_report_pending)
+    {
+      fault_report_pending = 0;
+      HAL_UART_Transmit(&huart3, (uint8_t *)"FAULT: MOTOR DISABLED\r\n", 23, 100);
+    }
+
     if (control_tick_1khz)
     {
       control_tick_1khz = 0;
+
+    if (motor_enabled &&
+        HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+    {
+      motorFaultTrip();
+      fault_report_pending = 1;
+    }
 
     /* 读 AS5600 角度 (供位置控制用) */
     {
       uint16_t raw = AS5600_ReadRawAngle();
       if (raw != 0xFFFF)
-        current_position = (float)raw * 360.0f / 4096.0f;
+        motorUpdateSensor(raw);
     }
 
     /* 位置模式：主循环 1kHz 控制（和 AS5600 更新同步）*/
@@ -169,6 +192,12 @@ int main(void)
       setPhaseVoltage(debug_torque, 0.0f, angle_el);
     }
 
+    if (control_mode == MODE_VELOCITY && motor_enabled)
+    {
+      updateVelocityRamp(target_velocity);
+      velocityControl(current_velocity_target);
+    }
+
     /* 速度斜坡 (仅速度模式需要) */
     if (control_mode == MODE_SPEED)
       updateSpeedRamp(target_speed);
@@ -185,6 +214,22 @@ int main(void)
         target_speed = (float)atof(rx_buf + 5);
         char buf[32];
         int n = sprintf(buf, "OK SPD %d\r\n", (int)target_speed);
+        HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+      }
+      else if (strncmp(rx_buf, "vel", 3) == 0)
+      {
+        if (control_mode != MODE_VELOCITY)
+        {
+          current_velocity_target = measured_velocity;
+          resetVelocityController();
+        }
+
+        control_mode = MODE_VELOCITY;
+        target_velocity = (float)atof(rx_buf + 3);
+        target_velocity = _constrain(target_velocity, -VELOCITY_TARGET_MAX,
+                                     VELOCITY_TARGET_MAX);
+        char buf[32];
+        int n = sprintf(buf, "OK VEL %d\r\n", (int)target_velocity);
         HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
       }
       else if (strncmp(rx_buf, "pos", 3) == 0)
@@ -250,40 +295,80 @@ int main(void)
       else if (strcmp(rx_buf, "stop") == 0)
       {
         motor_enabled = 0;
+        target_speed = 0.0f;
+        current_speed = 0.0f;
+        target_velocity = 0.0f;
+        current_velocity_target = 0.0f;
+        resetVelocityController();
         HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_RESET);
         HAL_UART_Transmit(&huart3, (uint8_t *)"STOP\r\n", 5, 100);
       }
       else if (strcmp(rx_buf, "start") == 0)
       {
-        motor_enabled = 1;
-        if (control_mode == MODE_POSITION)
+        if (motor_fault_latched ||
+            HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
         {
-          ramped_position = current_position;
-          position_ramp_tick = HAL_GetTick();
+          motorFaultTrip();
+          HAL_UART_Transmit(&huart3, (uint8_t *)"ERR FAULT: clearfault first\r\n", 29, 100);
         }
-        HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_SET);
-        HAL_UART_Transmit(&huart3, (uint8_t *)"START\r\n", 6, 100);
+        else
+        {
+          motor_enabled = 1;
+          if (control_mode == MODE_POSITION)
+          {
+            ramped_position = current_position;
+            position_ramp_tick = HAL_GetTick();
+          }
+          else if (control_mode == MODE_VELOCITY)
+          {
+            current_velocity_target = measured_velocity;
+            resetVelocityController();
+          }
+          HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_SET);
+          HAL_UART_Transmit(&huart3, (uint8_t *)"START\r\n", 6, 100);
+        }
+      }
+      else if (strcmp(rx_buf, "clearfault") == 0)
+      {
+        if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+        {
+          HAL_UART_Transmit(&huart3, (uint8_t *)"ERR FLT LOW\r\n", 13, 100);
+        }
+        else
+        {
+          motor_fault_latched = 0;
+          HAL_UART_Transmit(&huart3, (uint8_t *)"FAULT CLEARED\r\n", 15, 100);
+        }
       }
       else if (strcmp(rx_buf, "status") == 0)
       {
         char buf[80];
+        uint8_t flt_low = (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET) ? 1U : 0U;
         if (control_mode == MODE_POSITION) {
           float err = ramped_position - current_position;
           if (err > 180.0f) err -= 360.0f;
           if (err < -180.0f) err += 360.0f;
           float uq = PID_KP * err;
           uq = _constrain(uq, -PID_OUTPUT_MAX, PID_OUTPUT_MAX);
-          int n = sprintf(buf, "POS tg=%d rp=%d cur=%d err=%d up=%d en=%d\r\n",
+          int n = sprintf(buf, "POS tg=%d rp=%d cur=%d vel=%d err=%d up=%d en=%d flt=%u lat=%u\r\n",
             (int)target_position, (int)ramped_position, (int)current_position,
-            (int)err, (int)uq, motor_enabled);
+            (int)measured_velocity, (int)err, (int)uq, motor_enabled, flt_low, motor_fault_latched);
+          HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+        } else if (control_mode == MODE_VELOCITY) {
+          int n = sprintf(buf, "VEL tg=%d cmd=%d cur=%d uq10=%d en=%d flt=%u lat=%u\r\n",
+            (int)target_velocity, (int)current_velocity_target,
+            (int)measured_velocity, (int)(velocity_uq * 10.0f), motor_enabled,
+            flt_low, motor_fault_latched);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else if (control_mode == MODE_TORQUE) {
-          int n = sprintf(buf, "TORQUE uq=%d cur=%d en=%d\r\n",
-            (int)debug_torque, (int)current_position, motor_enabled);
+          int n = sprintf(buf, "TORQUE uq=%d cur=%d vel=%d en=%d flt=%u lat=%u\r\n",
+            (int)debug_torque, (int)current_position, (int)measured_velocity,
+            motor_enabled, flt_low, motor_fault_latched);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else {
-          int n = sprintf(buf, "SPD spd=%d tg=%d en=%d\r\n",
-            (int)current_speed, (int)target_speed, motor_enabled);
+          int n = sprintf(buf, "SPD spd=%d tg=%d vel=%d en=%d flt=%u lat=%u\r\n",
+            (int)current_speed, (int)target_speed, (int)measured_velocity,
+            motor_enabled, flt_low, motor_fault_latched);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         }
       }

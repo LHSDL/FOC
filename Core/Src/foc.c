@@ -2,7 +2,12 @@
 #include "tim.h"
 
 float debug_torque = 0.0f;
+float measured_velocity = 0.0f;
+float target_velocity = 0.0f;
+float current_velocity_target = 0.0f;
+float velocity_uq = 0.0f;
 float zero_electric_angle = 0.0f;
+volatile uint8_t motor_fault_latched = 0;
 
 /* ========== 全局状态定义 ========== */
 float  shaft_angle      = 0.0f;   /* 机械角度 (rad)，不断累加 */
@@ -17,6 +22,7 @@ float  phase_offset     = 0.0f;   /* 相位校准偏移 (rad) */
 /* PID 状态（静态，仅 foc.c 内部使用）*/
 static float pid_integral   = 0.0f;
 static float pid_last_error = 0.0f;
+static float velocity_integral = 0.0f;
 
 /* ========== 256 点 sin 查表 (值域 [-1.0, +1.0]) ========== */
 static const float sin_table[256] = {
@@ -99,6 +105,24 @@ void setPwm(float Ua, float Ub, float Uc)
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (uint16_t)ccr_c);
 }
 
+void motorFaultTrip(void)
+{
+    motor_fault_latched = 1;
+    motor_enabled = 0;
+    target_speed = 0.0f;
+    current_speed = 0.0f;
+    debug_torque = 0.0f;
+    target_velocity = 0.0f;
+    current_velocity_target = 0.0f;
+    velocity_integral = 0.0f;
+    velocity_uq = 0.0f;
+
+    HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_RESET);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 0U);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0U);
+}
+
 /* ================================================================
  * normalizeAngle — 归一化到 [0, 2π)
  * ================================================================ */
@@ -106,6 +130,43 @@ float normalizeAngle(float angle)
 {
     float a = fmodf(angle, 2.0f * 3.14159265f);
     return (a >= 0.0f) ? a : (a + 2.0f * 3.14159265f);
+}
+
+void motorUpdateSensor(uint16_t raw_angle)
+{
+    static uint8_t initialized = 0;
+    static uint8_t sample_ticks = 0;
+    static uint16_t window_start_raw = 0;
+
+    current_position = (float)raw_angle * 360.0f / 4096.0f;
+
+    if (!initialized)
+    {
+        initialized = 1;
+        window_start_raw = raw_angle;
+        sample_ticks = 0;
+        measured_velocity = 0.0f;
+        return;
+    }
+
+    if (++sample_ticks < VELOCITY_SAMPLE_TICKS)
+        return;
+
+    int32_t delta_raw = (int32_t)raw_angle - (int32_t)window_start_raw;
+    if (delta_raw > 2048)
+        delta_raw -= 4096;
+    else if (delta_raw < -2048)
+        delta_raw += 4096;
+
+    float instant_velocity = (float)delta_raw * 360.0f *
+                             (float)CONTROL_TASK_FREQ /
+                             (4096.0f * (float)VELOCITY_SAMPLE_TICKS);
+
+    measured_velocity += VELOCITY_FILTER_ALPHA *
+                         (instant_velocity - measured_velocity);
+
+    window_start_raw = raw_angle;
+    sample_ticks = 0;
 }
 
 /* ================================================================
@@ -161,7 +222,8 @@ float velocityOpenloop(float velocity)
     }
 
     /* 位置模式不干涉，让主循环的 positionControl 独占 PWM */
-    if (control_mode == MODE_POSITION || control_mode == MODE_TORQUE)
+    if (control_mode == MODE_POSITION || control_mode == MODE_TORQUE ||
+        control_mode == MODE_VELOCITY)
         return 0.0f;
 
     /* 从 stop/零速 重新启动时，用 AS5600 实际角度同步 shaft_angle */
@@ -250,6 +312,71 @@ float positionRamp(float current_target_deg, float final_target_deg, float dt_s)
 
     current_target_deg = fmodf(current_target_deg, 360.0f);
     return (current_target_deg >= 0.0f) ? current_target_deg : (current_target_deg + 360.0f);
+}
+
+void resetVelocityController(void)
+{
+    velocity_integral = 0.0f;
+    velocity_uq = 0.0f;
+}
+
+void updateVelocityRamp(float target)
+{
+    float max_step = VELOCITY_ACCEL * 0.001f;
+
+    if (current_velocity_target < target)
+    {
+        current_velocity_target += max_step;
+        if (current_velocity_target > target)
+            current_velocity_target = target;
+    }
+    else if (current_velocity_target > target)
+    {
+        current_velocity_target -= max_step;
+        if (current_velocity_target < target)
+            current_velocity_target = target;
+    }
+}
+
+void velocityControl(float target_velocity_deg_s)
+{
+    if (!motor_enabled)
+    {
+        resetVelocityController();
+        setPhaseVoltage(0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    if (fabsf(target_velocity_deg_s) < VELOCITY_STOP_DEADBAND &&
+        fabsf(measured_velocity) < VELOCITY_STOP_DEADBAND)
+    {
+        resetVelocityController();
+        setPhaseVoltage(0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float error = target_velocity_deg_s - measured_velocity;
+    float proportional = VELOCITY_KP * error;
+    float candidate_integral = velocity_integral + error * 0.001f;
+    candidate_integral = _constrain(candidate_integral,
+                                    -VELOCITY_INTEGRAL_MAX,
+                                    VELOCITY_INTEGRAL_MAX);
+
+    float candidate_uq = proportional + VELOCITY_KI * candidate_integral;
+    if (!((candidate_uq > VELOCITY_OUTPUT_MAX && error > 0.0f) ||
+          (candidate_uq < -VELOCITY_OUTPUT_MAX && error < 0.0f)))
+    {
+        velocity_integral = candidate_integral;
+    }
+
+    velocity_uq = proportional + VELOCITY_KI * velocity_integral;
+    velocity_uq = _constrain(velocity_uq, -VELOCITY_OUTPUT_MAX,
+                              VELOCITY_OUTPUT_MAX);
+
+    float mech_rad = current_position * (3.14159265f / 180.0f);
+    float angle_el = normalizeAngle(-mech_rad * (float)MOTOR_POLE_PAIRS -
+                                    zero_electric_angle);
+    setPhaseVoltage(-velocity_uq, 0.0f, angle_el);
 }
 
 void positionControl(float target_angle_deg)

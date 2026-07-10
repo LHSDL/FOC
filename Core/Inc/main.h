@@ -59,6 +59,9 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define MOTOR_EN_Pin GPIO_PIN_5
 #define MOTOR_EN_GPIO_Port GPIOA
+#define MOTOR_FLT_Pin GPIO_PIN_6
+#define MOTOR_FLT_GPIO_Port GPIOA
+#define MOTOR_FLT_EXTI_IRQn EXTI9_5_IRQn
 
 /* USER CODE BEGIN Private defines */
 
