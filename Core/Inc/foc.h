@@ -25,7 +25,9 @@
 #define PID_INTEGRAL_MAX        5000.0f     /* 积分限幅 */
 #define PID_OUTPUT_MAX          3.0f     /* Uq 输出限幅 (V) */
 #define ALIGN_VOLTAGE           2.0f      /* Ud voltage used by align command */
-#define POSITION_RAMP_SPEED     180.0f    /* position target speed (deg/s) */
+#define CONTROL_TASK_FREQ        1000U    /* Sensor and closed-loop task rate (Hz) */
+#define CONTROL_TASK_DIVIDER     4U       /* CONTROL_FREQ / CONTROL_TASK_FREQ */
+#define POSITION_RAMP_SPEED     240.0f    /* position target speed (deg/s) */
 
 /* ========== 控制模式 ========== */
 #define MODE_SPEED              0

@@ -44,6 +44,7 @@ static uint8_t  rx_byte;
 static char     rx_buf[32];
 static volatile uint8_t rx_idx   = 0;
 static volatile uint8_t rx_ready = 0;
+static volatile uint8_t control_tick_1khz = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -54,6 +55,22 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  static uint8_t control_divider = 0;
+
+  if (htim->Instance != TIM2)
+    return;
+
+  if (control_mode == MODE_SPEED)
+    velocityOpenloop(current_speed);
+
+  if (++control_divider >= CONTROL_TASK_DIVIDER)
+  {
+    control_divider = 0;
+    control_tick_1khz = 1;
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -123,6 +140,10 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    if (control_tick_1khz)
+    {
+      control_tick_1khz = 0;
+
     /* 读 AS5600 角度 (供位置控制用) */
     {
       uint16_t raw = AS5600_ReadRawAngle();
@@ -151,6 +172,8 @@ int main(void)
     /* 速度斜坡 (仅速度模式需要) */
     if (control_mode == MODE_SPEED)
       updateSpeedRamp(target_speed);
+
+    }
 
     if (rx_ready)
     {
@@ -304,7 +327,6 @@ int main(void)
       }
     }
 
-    HAL_Delay(1);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
