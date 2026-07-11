@@ -17,6 +17,7 @@
 /* USER CODE BEGIN Includes */
 #include "foc.h"
 #include "as5600.h"
+#include "serial_protocol.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -46,16 +47,265 @@ static volatile uint8_t rx_idx   = 0;
 static volatile uint8_t rx_ready = 0;
 static volatile uint8_t control_tick_1khz = 0;
 static volatile uint8_t fault_report_pending = 0;
+static float ramped_position = 0.0f;
+static uint32_t position_ramp_tick = 0U;
+
+#define BINARY_RX_QUEUE_SIZE           2U
+#define UART_VELOCITY_TIMEOUT_MS       200U
+
+#define PROTOCOL_RESULT_OK             0U
+#define PROTOCOL_RESULT_FLT_LOW        1U
+#define PROTOCOL_RESULT_FAULT_LATCHED  2U
+#define PROTOCOL_RESULT_BAD_PARAMETER  3U
+#define PROTOCOL_RESULT_BAD_STATE      4U
+#define PROTOCOL_RESULT_UNKNOWN_CMD    5U
+
+static SerialProtocolParser protocol_parser;
+static volatile uint8_t binary_rx_head = 0U;
+static volatile uint8_t binary_rx_tail = 0U;
+static SerialProtocolFrame binary_rx_queue[BINARY_RX_QUEUE_SIZE];
+static uint32_t protocol_last_velocity_tick = 0U;
+static uint8_t protocol_velocity_watchdog_armed = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
+static uint8_t binaryFramePop(SerialProtocolFrame *out);
+static void motorCommandStop(void);
+static uint8_t motorCommandStart(void);
+static uint8_t motorCommandClearFault(void);
+static void motorSetVelocityTarget(float velocity_deg_s);
+static uint8_t motorCommandVelocity(float velocity_deg_s);
+static void protocolSendAck(uint8_t seq, uint8_t result);
+static void protocolSendStatus(uint8_t seq);
+static void protocolProcessFrame(const SerialProtocolFrame *frame);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static uint8_t binaryFramePop(SerialProtocolFrame *out)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+
+  if (binary_rx_tail == binary_rx_head)
+  {
+    if (primask == 0U) __enable_irq();
+    return 0U;
+  }
+
+  *out = binary_rx_queue[binary_rx_tail];
+  binary_rx_tail = (uint8_t)((binary_rx_tail + 1U) % BINARY_RX_QUEUE_SIZE);
+
+  if (primask == 0U) __enable_irq();
+  return 1U;
+}
+
+static void motorCommandStop(void)
+{
+  motor_enabled = 0U;
+  target_speed = 0.0f;
+  current_speed = 0.0f;
+  target_velocity = 0.0f;
+  current_velocity_target = 0.0f;
+  resetVelocityController();
+  protocol_velocity_watchdog_armed = 0U;
+  HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_RESET);
+}
+
+static uint8_t motorCommandStart(void)
+{
+  if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+  {
+    motorFaultTrip();
+    return PROTOCOL_RESULT_FLT_LOW;
+  }
+
+  if (motor_fault_latched)
+    return PROTOCOL_RESULT_FAULT_LATCHED;
+
+  motor_enabled = 1U;
+  if (control_mode == MODE_POSITION)
+  {
+    ramped_position = current_position;
+    position_ramp_tick = HAL_GetTick();
+  }
+  else if (control_mode == MODE_VELOCITY)
+  {
+    current_velocity_target = measured_velocity;
+    resetVelocityController();
+  }
+
+  HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_SET);
+  return PROTOCOL_RESULT_OK;
+}
+
+static uint8_t motorCommandClearFault(void)
+{
+  if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+    return PROTOCOL_RESULT_FLT_LOW;
+
+  motor_fault_latched = 0U;
+  return PROTOCOL_RESULT_OK;
+}
+
+static void motorSetVelocityTarget(float velocity_deg_s)
+{
+  if (control_mode != MODE_VELOCITY)
+  {
+    current_velocity_target = measured_velocity;
+    resetVelocityController();
+  }
+
+  control_mode = MODE_VELOCITY;
+  target_velocity = _constrain(velocity_deg_s, -VELOCITY_TARGET_MAX,
+                                VELOCITY_TARGET_MAX);
+}
+
+static uint8_t motorCommandVelocity(float velocity_deg_s)
+{
+  if (!motor_enabled)
+    return PROTOCOL_RESULT_BAD_STATE;
+  if (motor_fault_latched)
+    return PROTOCOL_RESULT_FAULT_LATCHED;
+
+  motorSetVelocityTarget(velocity_deg_s);
+  return PROTOCOL_RESULT_OK;
+}
+
+static int16_t protocolFloatToI16(float value)
+{
+  if (value > 32767.0f) return 32767;
+  if (value < -32768.0f) return -32768;
+  return (int16_t)value;
+}
+
+static void protocolPutLe16(uint8_t *dst, int16_t value)
+{
+  uint16_t raw = (uint16_t)value;
+  dst[0] = (uint8_t)raw;
+  dst[1] = (uint8_t)(raw >> 8U);
+}
+
+static void protocolSendAck(uint8_t seq, uint8_t result)
+{
+  uint8_t payload[1] = { result };
+  uint8_t bytes[8];
+  uint8_t length = SerialProtocol_Build(SERIAL_CMD_ACK, seq, payload, 1U,
+                                        bytes, sizeof(bytes));
+
+  if (length != 0U)
+    HAL_UART_Transmit(&huart3, bytes, length, 20U);
+}
+
+static void protocolSendStatus(uint8_t seq)
+{
+  uint8_t payload[8];
+  uint8_t flags = 0U;
+  int8_t limit_state = softLimitState();
+  uint8_t bytes[16];
+  uint8_t length;
+
+  if (motor_enabled) flags |= 0x01U;
+  if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+    flags |= 0x02U;
+  if (motor_fault_latched) flags |= 0x04U;
+  if (limit_state < 0) flags |= 0x08U;
+  if (limit_state > 0) flags |= 0x10U;
+
+  protocolPutLe16(&payload[0], protocolFloatToI16(current_position * 10.0f));
+  protocolPutLe16(&payload[2], protocolFloatToI16(measured_velocity * 10.0f));
+  protocolPutLe16(&payload[4], protocolFloatToI16(target_velocity * 10.0f));
+  payload[6] = control_mode;
+  payload[7] = flags;
+
+  length = SerialProtocol_Build(SERIAL_CMD_STATUS, seq, payload,
+                                sizeof(payload), bytes, sizeof(bytes));
+  if (length != 0U)
+    HAL_UART_Transmit(&huart3, bytes, length, 20U);
+}
+
+static void protocolProcessFrame(const SerialProtocolFrame *frame)
+{
+  uint8_t result;
+
+  switch (frame->cmd)
+  {
+  case SERIAL_CMD_PING:
+    protocolSendAck(frame->seq, frame->payload_length == 0U ?
+                    PROTOCOL_RESULT_OK : PROTOCOL_RESULT_BAD_PARAMETER);
+    break;
+
+  case SERIAL_CMD_ENABLE:
+    if (frame->payload_length != 1U || frame->payload[0] > 1U)
+    {
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+    }
+    else if (frame->payload[0] == 0U)
+    {
+      motorCommandStop();
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_OK);
+    }
+    else
+    {
+      protocolSendAck(frame->seq, motorCommandStart());
+    }
+    break;
+
+  case SERIAL_CMD_VELOCITY:
+    if (frame->payload_length != 2U)
+    {
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+      break;
+    }
+    {
+      int16_t wire_velocity = (int16_t)((uint16_t)frame->payload[0] |
+                            ((uint16_t)frame->payload[1] << 8U));
+      result = motorCommandVelocity((float)wire_velocity * 0.1f);
+      if (result == PROTOCOL_RESULT_OK)
+      {
+        protocol_last_velocity_tick = HAL_GetTick();
+        protocol_velocity_watchdog_armed = 1U;
+      }
+      protocolSendAck(frame->seq, result);
+    }
+    break;
+
+  case SERIAL_CMD_ESTOP:
+    if (frame->payload_length != 0U)
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+    else
+    {
+      motorCommandStop();
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_OK);
+    }
+    break;
+
+  case SERIAL_CMD_CLEAR_FAULT:
+    if (frame->payload_length != 0U)
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+    else
+      protocolSendAck(frame->seq, motorCommandClearFault());
+    break;
+
+  case SERIAL_CMD_GET_STATUS:
+    if (frame->payload_length != 0U)
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+    else
+    {
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_OK);
+      protocolSendStatus(frame->seq);
+    }
+    break;
+
+  default:
+    protocolSendAck(frame->seq, PROTOCOL_RESULT_UNKNOWN_CMD);
+    break;
+  }
+}
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   static uint8_t control_divider = 0;
@@ -129,6 +379,7 @@ int main(void)
 
   HAL_TIM_Base_Start_IT(&htim2);
 
+  SerialProtocol_Init(&protocol_parser);
   HAL_UART_Receive_IT(&huart3, &rx_byte, 1);
 
   HAL_UART_Transmit(&huart3, (uint8_t *)"FOC Ready\r\n", strlen("FOC Ready\r\n"), 100);
@@ -142,14 +393,21 @@ int main(void)
     HAL_UART_Transmit(&huart3, (uint8_t *)"AS5600 FAIL\r\n", 14, 100);
   }
 
-  float ramped_position = 0.0f;
-  uint32_t position_ramp_tick = HAL_GetTick();
+  ramped_position = 0.0f;
+  position_ramp_tick = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    if (protocol_velocity_watchdog_armed &&
+        (uint32_t)(HAL_GetTick() - protocol_last_velocity_tick) >
+        UART_VELOCITY_TIMEOUT_MS)
+    {
+      motorCommandStop();
+    }
+
     if (fault_report_pending)
     {
       fault_report_pending = 0;
@@ -204,6 +462,12 @@ int main(void)
 
     }
 
+    {
+      SerialProtocolFrame frame;
+      while (binaryFramePop(&frame))
+        protocolProcessFrame(&frame);
+    }
+
     if (rx_ready)
     {
       rx_ready = 0;
@@ -218,16 +482,7 @@ int main(void)
       }
       else if (strncmp(rx_buf, "vel", 3) == 0)
       {
-        if (control_mode != MODE_VELOCITY)
-        {
-          current_velocity_target = measured_velocity;
-          resetVelocityController();
-        }
-
-        control_mode = MODE_VELOCITY;
-        target_velocity = (float)atof(rx_buf + 3);
-        target_velocity = _constrain(target_velocity, -VELOCITY_TARGET_MAX,
-                                     VELOCITY_TARGET_MAX);
+        motorSetVelocityTarget((float)atof(rx_buf + 3));
         char buf[32];
         int n = sprintf(buf, "OK VEL %d\r\n", (int)target_velocity);
         HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
@@ -295,49 +550,28 @@ int main(void)
       }
       else if (strcmp(rx_buf, "stop") == 0)
       {
-        motor_enabled = 0;
-        target_speed = 0.0f;
-        current_speed = 0.0f;
-        target_velocity = 0.0f;
-        current_velocity_target = 0.0f;
-        resetVelocityController();
-        HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_RESET);
+        motorCommandStop();
         HAL_UART_Transmit(&huart3, (uint8_t *)"STOP\r\n", 5, 100);
       }
       else if (strcmp(rx_buf, "start") == 0)
       {
-        if (motor_fault_latched ||
-            HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+        if (motorCommandStart() != PROTOCOL_RESULT_OK)
         {
-          motorFaultTrip();
           HAL_UART_Transmit(&huart3, (uint8_t *)"ERR FAULT: clearfault first\r\n", 29, 100);
         }
         else
         {
-          motor_enabled = 1;
-          if (control_mode == MODE_POSITION)
-          {
-            ramped_position = current_position;
-            position_ramp_tick = HAL_GetTick();
-          }
-          else if (control_mode == MODE_VELOCITY)
-          {
-            current_velocity_target = measured_velocity;
-            resetVelocityController();
-          }
-          HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_SET);
           HAL_UART_Transmit(&huart3, (uint8_t *)"START\r\n", 6, 100);
         }
       }
       else if (strcmp(rx_buf, "clearfault") == 0)
       {
-        if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+        if (motorCommandClearFault() != PROTOCOL_RESULT_OK)
         {
           HAL_UART_Transmit(&huart3, (uint8_t *)"ERR FLT LOW\r\n", 13, 100);
         }
         else
         {
-          motor_fault_latched = 0;
           HAL_UART_Transmit(&huart3, (uint8_t *)"FAULT CLEARED\r\n", 15, 100);
         }
       }
@@ -468,20 +702,39 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART3)
   {
-    uint8_t ch = rx_byte;
-    if (ch == '\r' || ch == '\n')
+    SerialProtocolFrame decoded;
+    SerialProtocolFeedResult input =
+        SerialProtocol_Feed(&protocol_parser, rx_byte, &decoded);
+
+    /* ISR only enqueues complete binary frames; motor state changes in main. */
+    if (input == SERIAL_PROTOCOL_INPUT_FRAME)
     {
-      if (rx_idx > 0)
+      uint8_t next_head =
+          (uint8_t)((binary_rx_head + 1U) % BINARY_RX_QUEUE_SIZE);
+      if (next_head != binary_rx_tail)
       {
-        rx_buf[rx_idx] = '\0';
-        rx_ready = 1;
-        rx_idx   = 0;
+        binary_rx_queue[binary_rx_head] = decoded;
+        binary_rx_head = next_head;
       }
     }
-    else if (rx_idx < 31 && ch >= ' ' && ch <= '~')
+    else if (input == SERIAL_PROTOCOL_INPUT_TEXT)
     {
-      rx_buf[rx_idx++] = (char)ch;
+      uint8_t ch = rx_byte;
+      if (ch == '\r' || ch == '\n')
+      {
+        if (rx_idx > 0)
+        {
+          rx_buf[rx_idx] = '\0';
+          rx_ready = 1;
+          rx_idx   = 0;
+        }
+      }
+      else if (rx_idx < 31 && ch >= ' ' && ch <= '~')
+      {
+        rx_buf[rx_idx++] = (char)ch;
+      }
     }
+
     HAL_UART_Receive_IT(&huart3, &rx_byte, 1);
   }
 }

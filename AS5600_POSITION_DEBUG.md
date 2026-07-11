@@ -359,3 +359,34 @@ md=1 ml=0 mh=0
 这些是后续调试的基准。
 
 如果某个基准突然变了，不要继续调 PID，先回到对应层排查。
+
+---
+
+## 9. RK 串口二进制协议测试
+
+串口仍为 USART3，参数 `115200 8N1`。二进制帧格式：
+
+```text
+AA 55 LEN CMD SEQ PAYLOAD CRC8
+```
+
+CRC 为 CRC-8/ATM，覆盖 `LEN` 到最后一个负载字节。命令：
+
+- `0x01 PING`
+- `0x02 ENABLE`，负载 1 字节：`0` 停止、`1` 使能
+- `0x03 VELOCITY`，负载为小端有符号 `int16`，单位 `0.1 deg/s`
+- `0x04 ESTOP`
+- `0x05 CLEAR_FAULT`
+- `0x06 GET_STATUS`
+
+MCU 返回 `0x80 ACK` 和 `0x81 STATUS`。ACK 负载 1 字节：`0` 成功、`1` FLT 低、`2` 故障锁存、`3` 参数错误、`4` 状态不允许、`5` 未知命令。
+
+### 超时测试
+
+1. 二进制发送 `ENABLE=1`，确认收到 ACK 成功；随后用 ASCII 手动执行一次 `align`。
+2. 以约 30 Hz 连续发送 `VELOCITY=0` 持续 1 秒，确认 EN 保持使能且不会触发停车。
+3. 以约 30 Hz 连续发送正、负 `VELOCITY`，确认速度闭环正常。
+4. 停止发送全部二进制帧，确认最后一个有效 VELOCITY 帧后约 200 ms EN 自动关闭。
+5. 发送 `GET_STATUS`，确认 STATUS 的 flags bit0（EN）为 0。
+
+`VELOCITY=0` 是正常的静止速度目标，不关闭 EN；只有二进制速度帧超过 200 ms 未到达时才触发安全停车。

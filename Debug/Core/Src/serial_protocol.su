@@ -1,0 +1,4 @@
+../Core/Src/serial_protocol.c:12:6:SerialProtocol_Init	16	static
+../Core/Src/serial_protocol.c:19:9:SerialProtocol_Crc8	24	static
+../Core/Src/serial_protocol.c:36:9:SerialProtocol_Build	32	static
+../Core/Src/serial_protocol.c:64:26:SerialProtocol_Feed	48	static
