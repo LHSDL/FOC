@@ -16,6 +16,7 @@
 #define SERIAL_CMD_ESTOP              0x04U
 #define SERIAL_CMD_CLEAR_FAULT        0x05U
 #define SERIAL_CMD_GET_STATUS         0x06U
+#define SERIAL_CMD_ALIGN              0x07U
 #define SERIAL_CMD_ACK                0x80U
 #define SERIAL_CMD_STATUS             0x81U
 

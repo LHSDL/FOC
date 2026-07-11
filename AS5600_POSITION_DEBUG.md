@@ -383,10 +383,10 @@ MCU 返回 `0x80 ACK` 和 `0x81 STATUS`。ACK 负载 1 字节：`0` 成功、`1`
 
 ### 超时测试
 
-1. 二进制发送 `ENABLE=1`，确认收到 ACK 成功；随后用 ASCII 手动执行一次 `align`。
-2. 以约 30 Hz 连续发送 `VELOCITY=0` 持续 1 秒，确认 EN 保持使能且不会触发停车。
-3. 以约 30 Hz 连续发送正、负 `VELOCITY`，确认速度闭环正常。
-4. 停止发送全部二进制帧，确认最后一个有效 VELOCITY 帧后约 200 ms EN 自动关闭。
-5. 发送 `GET_STATUS`，确认 STATUS 的 flags bit0（EN）为 0。
+1. 电机 EN 为 0 时二进制发送 `ALIGN=0x07`，等待约 1 秒后的 ACK 成功；确认对齐完成后 EN 已自动关闭。
+2. 二进制发送 `ENABLE=1`，确认 ACK 成功。
+3. 以约 30 Hz 连续发送 `VELOCITY=0` 持续 1 秒，确认 EN 保持使能且不会触发停车。
+4. 以约 30 Hz 连续发送正、负 `VELOCITY`，确认速度闭环正常。
+5. 停止发送全部二进制帧，确认最后一个有效 VELOCITY 帧后约 200 ms EN 自动关闭；发送 `GET_STATUS`，确认 STATUS 的 flags bit0（EN）为 0。
 
 `VELOCITY=0` 是正常的静止速度目标，不关闭 EN；只有二进制速度帧超过 200 ms 未到达时才触发安全停车。

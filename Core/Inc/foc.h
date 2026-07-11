@@ -25,6 +25,8 @@
 #define PID_INTEGRAL_MAX        5000.0f     /* 积分限幅 */
 #define PID_OUTPUT_MAX          3.0f     /* Uq 输出限幅 (V) */
 #define ALIGN_VOLTAGE           2.0f      /* Ud voltage used by align command */
+#define ALIGN_HOLD_MS            1000U
+#define ALIGN_TIMEOUT_MS         1500U
 #define CONTROL_TASK_FREQ        1000U    /* Sensor and closed-loop task rate (Hz) */
 #define CONTROL_TASK_DIVIDER     4U       /* CONTROL_FREQ / CONTROL_TASK_FREQ */
 #define VELOCITY_SAMPLE_TICKS    10U      /* 10 ms velocity measurement window */
@@ -47,6 +49,7 @@
 #define MODE_POSITION           1
 #define MODE_TORQUE             2
 #define MODE_VELOCITY           3
+#define MODE_ALIGN              4
 
 /* ========== 全局状态 ========== */
 extern float  shaft_angle;              /* 机械角度 (rad) */

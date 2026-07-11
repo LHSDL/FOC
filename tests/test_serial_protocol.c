@@ -26,6 +26,18 @@ static void test_build_velocity_frame(void)
     assert(frame[7] == SerialProtocol_Crc8(&frame[2], 5U));
 }
 
+static void test_build_align_frame(void)
+{
+    uint8_t frame[8] = {0};
+    uint8_t length = SerialProtocol_Build(SERIAL_CMD_ALIGN, 1U, 0, 0U,
+                                          frame, sizeof(frame));
+
+    assert(length == 6U);
+    assert(frame[0] == 0xAAU && frame[1] == 0x55U);
+    assert(frame[2] == 2U && frame[3] == SERIAL_CMD_ALIGN);
+    assert(frame[4] == 1U && frame[5] == 0xBAU);
+}
+
 static void test_parser_emits_one_valid_frame(void)
 {
     uint8_t bytes[] = { 0xAAU, 0x55U, 4U, SERIAL_CMD_VELOCITY,
@@ -79,6 +91,7 @@ int main(void)
 {
     test_crc8_atm_reference_vector();
     test_build_velocity_frame();
+    test_build_align_frame();
     test_parser_emits_one_valid_frame();
     test_parser_drops_bad_crc_and_recovers_text();
     test_ascii_bytes_remain_text();

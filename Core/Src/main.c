@@ -66,6 +66,20 @@ static volatile uint8_t binary_rx_tail = 0U;
 static SerialProtocolFrame binary_rx_queue[BINARY_RX_QUEUE_SIZE];
 static uint32_t protocol_last_velocity_tick = 0U;
 static uint8_t protocol_velocity_watchdog_armed = 0U;
+
+typedef enum
+{
+  ALIGN_IDLE = 0,
+  ALIGN_HOLD
+} AlignState;
+
+static AlignState align_state = ALIGN_IDLE;
+static uint8_t align_seq = 0U;
+static uint8_t align_binary_request = 0U;
+static uint16_t align_raw = 0U;
+static uint32_t align_start_tick = 0U;
+
+#define PROTOCOL_RESULT_ALIGN_FAILED  6U
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -77,6 +91,9 @@ static uint8_t motorCommandStart(void);
 static uint8_t motorCommandClearFault(void);
 static void motorSetVelocityTarget(float velocity_deg_s);
 static uint8_t motorCommandVelocity(float velocity_deg_s);
+static uint8_t alignStart(uint8_t seq, uint8_t binary_request);
+static void alignUpdate(void);
+static void alignFinish(uint8_t result);
 static void protocolSendAck(uint8_t seq, uint8_t result);
 static void protocolSendStatus(uint8_t seq);
 static void protocolProcessFrame(const SerialProtocolFrame *frame);
@@ -117,6 +134,9 @@ static void motorCommandStop(void)
 
 static uint8_t motorCommandStart(void)
 {
+  if (align_state != ALIGN_IDLE)
+    return PROTOCOL_RESULT_BAD_STATE;
+
   if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
   {
     motorFaultTrip();
@@ -166,6 +186,8 @@ static void motorSetVelocityTarget(float velocity_deg_s)
 
 static uint8_t motorCommandVelocity(float velocity_deg_s)
 {
+  if (align_state != ALIGN_IDLE)
+    return PROTOCOL_RESULT_BAD_STATE;
   if (!motor_enabled)
     return PROTOCOL_RESULT_BAD_STATE;
   if (motor_fault_latched)
@@ -173,6 +195,98 @@ static uint8_t motorCommandVelocity(float velocity_deg_s)
 
   motorSetVelocityTarget(velocity_deg_s);
   return PROTOCOL_RESULT_OK;
+}
+
+static uint8_t alignStart(uint8_t seq, uint8_t binary_request)
+{
+  if (align_state != ALIGN_IDLE || motor_enabled)
+    return PROTOCOL_RESULT_BAD_STATE;
+
+  if (HAL_GPIO_ReadPin(MOTOR_FLT_GPIO_Port, MOTOR_FLT_Pin) == GPIO_PIN_RESET)
+  {
+    motorFaultTrip();
+    return PROTOCOL_RESULT_FLT_LOW;
+  }
+
+  if (motor_fault_latched)
+    return PROTOCOL_RESULT_FAULT_LATCHED;
+
+  target_speed = 0.0f;
+  current_speed = 0.0f;
+  target_velocity = 0.0f;
+  current_velocity_target = 0.0f;
+  debug_torque = 0.0f;
+  resetVelocityController();
+  protocol_velocity_watchdog_armed = 0U;
+
+  align_seq = seq;
+  align_binary_request = binary_request;
+  align_start_tick = HAL_GetTick();
+  align_state = ALIGN_HOLD;
+  control_mode = MODE_ALIGN;
+  motor_enabled = 1U;
+  HAL_GPIO_WritePin(MOTOR_EN_GPIO_Port, MOTOR_EN_Pin, GPIO_PIN_SET);
+  setPhaseVoltage(0.0f, ALIGN_VOLTAGE, 0.0f);
+
+  return PROTOCOL_RESULT_OK;
+}
+
+static void alignFinish(uint8_t result)
+{
+  uint8_t binary_request = align_binary_request;
+  uint8_t seq = align_seq;
+
+  setPhaseVoltage(0.0f, 0.0f, 0.0f);
+  motorCommandStop();
+  control_mode = MODE_SPEED;
+  align_state = ALIGN_IDLE;
+  align_binary_request = 0U;
+
+  if (binary_request)
+  {
+    protocolSendAck(seq, result);
+  }
+  else if (result == PROTOCOL_RESULT_OK)
+  {
+    char buf[64];
+    int n = sprintf(buf, "ALIGN OK raw=%u pos=%d zero=%d\r\n",
+                    align_raw, (int)current_position,
+                    (int)(zero_electric_angle * 1000.0f));
+    HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+  }
+  else
+  {
+    HAL_UART_Transmit(&huart3, (uint8_t *)"ALIGN FAIL\r\n", 12, 100);
+  }
+}
+
+static void alignUpdate(void)
+{
+  uint32_t elapsed = (uint32_t)(HAL_GetTick() - align_start_tick);
+
+  if (align_state != ALIGN_HOLD)
+    return;
+
+  if (motor_fault_latched || elapsed >= ALIGN_TIMEOUT_MS)
+  {
+    alignFinish(PROTOCOL_RESULT_ALIGN_FAILED);
+    return;
+  }
+
+  if (elapsed < ALIGN_HOLD_MS)
+    return;
+
+  align_raw = AS5600_ReadRawAngle();
+  if (align_raw == 0xFFFF)
+  {
+    alignFinish(PROTOCOL_RESULT_ALIGN_FAILED);
+    return;
+  }
+
+  current_position = (float)align_raw * 360.0f / 4096.0f;
+  float mech_rad = current_position * (3.14159265f / 180.0f);
+  zero_electric_angle = normalizeAngle(-mech_rad * (float)MOTOR_POLE_PAIRS);
+  alignFinish(PROTOCOL_RESULT_OK);
 }
 
 static int16_t protocolFloatToI16(float value)
@@ -239,7 +353,11 @@ static void protocolProcessFrame(const SerialProtocolFrame *frame)
     break;
 
   case SERIAL_CMD_ENABLE:
-    if (frame->payload_length != 1U || frame->payload[0] > 1U)
+    if (align_state != ALIGN_IDLE)
+    {
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_STATE);
+    }
+    else if (frame->payload_length != 1U || frame->payload[0] > 1U)
     {
       protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
     }
@@ -278,6 +396,8 @@ static void protocolProcessFrame(const SerialProtocolFrame *frame)
       protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
     else
     {
+      if (align_state != ALIGN_IDLE)
+        alignFinish(PROTOCOL_RESULT_ALIGN_FAILED);
       motorCommandStop();
       protocolSendAck(frame->seq, PROTOCOL_RESULT_OK);
     }
@@ -297,6 +417,19 @@ static void protocolProcessFrame(const SerialProtocolFrame *frame)
     {
       protocolSendAck(frame->seq, PROTOCOL_RESULT_OK);
       protocolSendStatus(frame->seq);
+    }
+    break;
+
+  case SERIAL_CMD_ALIGN:
+    if (frame->payload_length != 0U)
+    {
+      protocolSendAck(frame->seq, PROTOCOL_RESULT_BAD_PARAMETER);
+    }
+    else
+    {
+      result = alignStart(frame->seq, 1U);
+      if (result != PROTOCOL_RESULT_OK)
+        protocolSendAck(frame->seq, result);
     }
     break;
 
@@ -456,6 +589,9 @@ int main(void)
       velocityControl(current_velocity_target);
     }
 
+    if (control_mode == MODE_ALIGN)
+      alignUpdate();
+
     /* 速度斜坡 (仅速度模式需要) */
     if (control_mode == MODE_SPEED)
       updateSpeedRamp(target_speed);
@@ -472,7 +608,14 @@ int main(void)
     {
       rx_ready = 0;
 
-      if (strncmp(rx_buf, "speed", 5) == 0)
+      if (align_state != ALIGN_IDLE &&
+          strcmp(rx_buf, "stop") != 0 &&
+          strcmp(rx_buf, "status") != 0 &&
+          strcmp(rx_buf, "angle") != 0)
+      {
+        HAL_UART_Transmit(&huart3, (uint8_t *)"ERR ALIGN BUSY\r\n", 16, 100);
+      }
+      else if (strncmp(rx_buf, "speed", 5) == 0)
       {
         control_mode = MODE_SPEED;
         target_speed = (float)atof(rx_buf + 5);
@@ -482,10 +625,17 @@ int main(void)
       }
       else if (strncmp(rx_buf, "vel", 3) == 0)
       {
-        motorSetVelocityTarget((float)atof(rx_buf + 3));
-        char buf[32];
-        int n = sprintf(buf, "OK VEL %d\r\n", (int)target_velocity);
-        HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+        if (align_state != ALIGN_IDLE)
+        {
+          HAL_UART_Transmit(&huart3, (uint8_t *)"ERR ALIGN BUSY\r\n", 16, 100);
+        }
+        else
+        {
+          motorSetVelocityTarget((float)atof(rx_buf + 3));
+          char buf[32];
+          int n = sprintf(buf, "OK VEL %d\r\n", (int)target_velocity);
+          HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+        }
       }
       else if (strncmp(rx_buf, "pos", 3) == 0)
       {
@@ -513,43 +663,18 @@ int main(void)
       }
       else if (strcmp(rx_buf, "align") == 0)
       {
-        char buf[64];
-
-        if (!motor_enabled)
-        {
-          HAL_UART_Transmit(&huart3, (uint8_t *)"ERR start first\r\n", 17, 100);
-        }
-        else
-        {
-          control_mode = MODE_TORQUE;
-          debug_torque = 0.0f;
-
+        uint8_t result = alignStart(0U, 0U);
+        if (result == PROTOCOL_RESULT_OK)
           HAL_UART_Transmit(&huart3, (uint8_t *)"ALIGN...\r\n", 10, 100);
-
-          setPhaseVoltage(0.0f, ALIGN_VOLTAGE, 0.0f);
-          HAL_Delay(1000);
-
-          uint16_t raw = AS5600_ReadRawAngle();
-          if (raw == 0xFFFF)
-          {
-            setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            HAL_UART_Transmit(&huart3, (uint8_t *)"ALIGN FAIL\r\n", 12, 100);
-          }
-          else
-          {
-            current_position = (float)raw * 360.0f / 4096.0f;
-            float mech_rad = current_position * (3.14159265f / 180.0f);
-            zero_electric_angle = normalizeAngle(-mech_rad * (float)MOTOR_POLE_PAIRS);
-            setPhaseVoltage(0.0f, 0.0f, 0.0f);
-
-            int n = sprintf(buf, "ALIGN OK raw=%u pos=%d zero=%d\r\n",
-              raw, (int)current_position, (int)(zero_electric_angle * 1000.0f));
-            HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
-          }
-        }
+        else if (result == PROTOCOL_RESULT_BAD_STATE)
+          HAL_UART_Transmit(&huart3, (uint8_t *)"ERR stop first\r\n", 16, 100);
+        else
+          HAL_UART_Transmit(&huart3, (uint8_t *)"ALIGN FAIL\r\n", 12, 100);
       }
       else if (strcmp(rx_buf, "stop") == 0)
       {
+        if (align_state != ALIGN_IDLE)
+          alignFinish(PROTOCOL_RESULT_ALIGN_FAILED);
         motorCommandStop();
         HAL_UART_Transmit(&huart3, (uint8_t *)"STOP\r\n", 5, 100);
       }
@@ -603,6 +728,10 @@ int main(void)
           int n = sprintf(buf, "TORQUE uq=%d cur=%d vel=%d en=%d flt=%u lat=%u lim=%d\r\n",
             (int)debug_torque, (int)current_position, (int)measured_velocity,
             motor_enabled, flt_low, motor_fault_latched, (int)limit_state);
+          HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+        } else if (control_mode == MODE_ALIGN) {
+          int n = sprintf(buf, "ALIGN en=%d flt=%u lat=%u\r\n",
+            motor_enabled, flt_low, motor_fault_latched);
           HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
         } else {
           int n = sprintf(buf, "SPD spd=%d tg=%d vel=%d en=%d flt=%u lat=%u lim=%d\r\n",
